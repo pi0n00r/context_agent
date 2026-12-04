@@ -1,0 +1,48 @@
+# SPDX-FileCopyrightText: 2026 Gary Bajaj
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+name: Build fleet image
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/pi0n00r/context_agent:2.12.0.1
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sign in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+
+      - name: Build image
+        run: |
+          docker build \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --tag "$IMAGE" \
+            .
+
+      - name: Run MCP lifecycle regression tests
+        run: |
+          docker run --rm \
+            --entrypoint /opt/app/.venv/bin/python \
+            --volume "$PWD/tests:/tests:ro" \
+            "$IMAGE" \
+            -m unittest discover -v -s /tests -p test_mcp_session_lifecycle.py
+
+      - name: Publish image
+        run: |
+          docker push "$IMAGE"
+          docker pull "$IMAGE"
+          docker image inspect --format '{{json .RepoDigests}} revision={{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE"
