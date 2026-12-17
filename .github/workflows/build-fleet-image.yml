@@ -37,13 +37,15 @@ jobs:
             --tag "$IMAGE" \
             .
 
-      - name: Run MCP lifecycle regression tests
+      - name: Run OpenAPI and client lifecycle regression tests
         run: |
-          docker run --rm \
-            --entrypoint /opt/app/.venv/bin/python \
-            --volume "$PWD/tests:/tests:ro" \
-            "$IMAGE" \
-            -m unittest discover -v -s /tests -p test_mcp_session_lifecycle.py
+          for test_file in test_openapi_tools.py test_nc_clients.py test_mcp_annotations.py; do
+            docker run --rm \
+              --entrypoint /opt/app/.venv/bin/python \
+              --volume "$PWD/tests:/tests:ro" \
+              "$IMAGE" \
+              "/tests/$test_file"
+          done
 
       - name: Publish image
         run: |
