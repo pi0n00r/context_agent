@@ -1,25 +1,152 @@
 # SPDX-FileCopyrightText: 2025 Nextcloud GmbH and Nextcloud contributors
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import json
+import re
 from datetime import datetime
 from typing import Optional
 
 import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
-from nc_py_api.talk import ConversationType
+from nc_py_api.talk import ConversationType, TalkMessage
 
 from ex_app.lib.all_tools.lib.files import count_shared_tree
 from ex_app.lib.all_tools.lib.impulse import (
 	ImpulseRadius,
 	Reversibility,
+	confirmation_display,
 	destructive,
 	impulse,
 	item_count,
 	read_only,
 	reversibility,
 )
-from ex_app.lib.all_tools.lib.tz import user_timezone_async
+from ex_app.lib.all_tools.lib.session import nc_request
+from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
+
+TYPE_NAMES = {
+	ConversationType.ONE_TO_ONE: 'one-to-one',
+	ConversationType.GROUP: 'group',
+	ConversationType.PUBLIC: 'public',
+	ConversationType.CHANGELOG: 'changelog',
+	ConversationType.FORMER: 'former one-to-one',
+	ConversationType.NOTE_TO_SELF: 'note-to-self',
+}
+
+# Talk names mention parameters after the mention: mention-group1, mention-team1. The parameter type is not
+# reliable for teams: Talk falls back to 'highlight' when the Teams app cannot resolve the team.
+# Whether a group or team includes the user would cost a membership request per message.
+GROUP_MENTION_PREFIXES = ('mention-group', 'mention-team')
+# Only things other tools act on. People, groups, rooms and 'highlight' (deleted users, phone callers,
+# thread titles) are named in the text already.
+OBJECT_TYPES = ('file', 'talk-poll', 'deck-card', 'geo-location')
+PLACEHOLDER = re.compile(r'\{([^{}]+)\}')
+# Talk returns at most 200 messages per history request
+TALK_PAGE_SIZE = 200
+# Talk can't seek to a date, so a before far back means paging through everything newer
+MAX_HISTORY_PAGES = 25
+
+
+def type_name(conversation_type: ConversationType) -> str:
+	# nc_py_api rejects unknown room types when reading conversation_type; the test checks every member is named.
+	return TYPE_NAMES[conversation_type]
+
+
+def _parameters(message_parameters) -> dict:
+	# Talk sends an empty JSON list instead of an object when a message has no parameters.
+	return message_parameters if isinstance(message_parameters, dict) else {}
+
+
+def resolve_mentions(message: str, message_parameters) -> str:
+	"""Replace each {placeholder} with what the user sees: @name for mentions, the name for files and other objects."""
+	params = _parameters(message_parameters)
+
+	# One pass, so a name that contains a placeholder (a file called "{mention-user1}.pdf") is not replaced again.
+	def substitute(match):
+		key = match.group(1)
+		param = params.get(key)
+		if param is None:
+			return match.group(0)
+		if key.startswith('mention-'):
+			return '@all' if param.get('type') == 'call' else f"@{param.get('name', param.get('id', ''))}"
+		return param.get('name', key)
+
+	return PLACEHOLDER.sub(substitute, message)
+
+
+def mentions_user(message_parameters, user_id: str):
+	"""True if the message mentions the user or @all, 'group' if it mentions a group or team, else False."""
+	group = False
+	for key, param in _parameters(message_parameters).items():
+		if not key.startswith('mention-'):
+			continue
+		kind = param.get('type')
+		# A federated user may share the local id; 'server' marks them as someone else.
+		if kind == 'call' or (kind == 'user' and param.get('id') == user_id and not param.get('server')):
+			return True
+		if key.startswith(GROUP_MENTION_PREFIXES):
+			group = True
+	return 'group' if group else False
+
+
+def shared_objects(message_parameters) -> list:
+	"""Files, polls, deck cards and other objects in a message, with the ids other tools need."""
+	return [
+		{'type': param.get('type'), 'id': param.get('id'), 'name': param.get('name')}
+		for key, param in _parameters(message_parameters).items()
+		if not key.startswith('mention-') and param.get('type') in OBJECT_TYPES
+	]
+
+
+def is_user(actor_type, actor_id, user_id: str) -> bool:
+	return actor_type == 'users' and actor_id == user_id
+
+
+async def _history_page(nc, token: str, last_known: int | None) -> tuple[list, int | None]:
+	"""
+	Up to a page of messages older than last_known (the newest without it), newest first,
+	and the id to continue from, or None at the start of the conversation.
+	"""
+	# noStatusUpdate: reading as the agent must not set the user's status to online
+	params = {'lookIntoFuture': 0, 'limit': TALK_PAGE_SIZE, 'noStatusUpdate': 1}
+	if last_known is not None:
+		params['lastKnownMessageId'] = last_known
+	response = await nc_request(
+		nc, 'GET', f"{nc.app_cfg.endpoint}/ocs/v2.php/apps/spreed/api/v1/chat/{token}",
+		params=params, headers={'OCS-APIRequest': 'true', 'Accept': 'application/json'},
+	)
+	if response.status_code == 304:
+		return [], None
+	if response.status_code >= 400:
+		raise ValueError(f"Talk could not list the messages (HTTP {response.status_code})")
+	# The oldest message Talk looked at, also when it hid all of them (expired, invisible to the user)
+	last_given = response.headers.get('X-Chat-Last-Given')
+	return response.json()['ocs']['data'], int(last_given) if last_given else None
+
+
+async def _messages_between(
+	nc, token: str, since: int | None, before: int | None, before_id: int | None, n_messages: int,
+) -> tuple[list, int | None]:
+	"""
+	At most n_messages of the messages with since < timestamp < before and an id below before_id,
+	newest first, and the before_id to continue from if more may match, else None.
+	"""
+	messages = []
+	last_known = before_id
+	for _ in range(MAX_HISTORY_PAGES):
+		page, last_known = await _history_page(nc, token, last_known)
+		reached_since = False
+		for message in page:
+			if since is not None and message['timestamp'] <= since:
+				# Talk orders by id, not by time, so the rest of the page is still checked
+				reached_since = True
+			elif before is None or message['timestamp'] < before:
+				if len(messages) == n_messages:
+					return messages, messages[-1]['id']
+				messages.append(message)
+		if reached_since or last_known is None:
+			return messages, None
+	return messages, last_known
 
 
 async def get_tools(nc: AsyncNextcloudApp):
@@ -48,6 +175,37 @@ async def get_tools(nc: AsyncNextcloudApp):
 		conv_map = {conv.display_name: conv for conv in conversations}
 		return conv_map[conversation_name].token
 
+	async def _get_poll(token: str, poll_id: int) -> dict:
+		return await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/poll/{token}/{poll_id}')
+
+	async def message_label(conversation_name, message_id):
+		"""Name the message by what Talk holds under this id, not by what the model says it is."""
+		token = await _get_token(conversation_name)
+		# Talk has no endpoint for one message alone; its context with limit 0 is just that message.
+		context = await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/chat/{token}/{message_id}/context', params={'limit': 0})
+		message = next((m for m in context if m.get('id') == int(message_id)), None)
+		if message is None:
+			raise ValueError(f'Message {message_id} is not in conversation "{conversation_name}"')
+		# The label is cut to a short line where it is shown, so the whole text can go.
+		text = resolve_mentions(message.get('message', ''), message.get('messageParameters'))
+		return {'message': text, 'author': message.get('actorDisplayName'), 'conversation': conversation_name}
+
+	async def poll_label(conversation_name, poll_id):
+		"""Name the poll by its question as Talk holds it under this id."""
+		poll = await _get_poll(await _get_token(conversation_name), poll_id)
+		return {'poll': poll.get('question'), 'conversation': conversation_name}
+
+	async def poll_vote_label(conversation_name, poll_id, option_ids):
+		"""Name the poll and the options voted for: the call names them only by their index."""
+		poll = await _get_poll(await _get_token(conversation_name), poll_id)
+		options = poll.get('options') or []
+		# Hooks see the arguments before they are validated, so one option can come as a bare index.
+		indices = option_ids if isinstance(option_ids, list) else [option_ids]
+		if not indices or any(not 0 <= int(i) < len(options) for i in indices):
+			raise ValueError(f'Poll {poll_id} has no option {option_ids!r}')
+		chosen = [str(options[int(i)]) for i in indices]
+		return {'poll': poll.get('question'), 'options': chosen, 'conversation': conversation_name}
+
 	# --- Conversations & Messages (enhanced existing tools) ---
 
 	@tool
@@ -57,7 +215,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		List all conversations of the current user in the Nextcloud Talk app.
 		Returns conversation names and tokens. The token is needed for other Talk tools.
-		:return: list of conversations with name, token, type, unread message count, and last activity (user's timezone)
+		:return: list of conversations with name, token, type (one-to-one, group, public, note-to-self, changelog, former one-to-one), unread message count, and last activity (user's timezone)
 		"""
 		conversations = await nc.talk.get_user_conversations()
 		tz_name = await user_timezone_async(nc)
@@ -68,7 +226,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 		return json.dumps([{
 			'name': conv.display_name,
 			'token': conv.token,
-			'type': conv.conversation_type,
+			'type': type_name(conv.conversation_type),
 			'unread_messages': conv.unread_messages_count,
 			'last_activity': datetime.fromtimestamp(conv.last_activity, tz).isoformat(timespec='minutes'),
 		} for conv in conversations])
@@ -90,6 +248,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(highlight=('message',))
 	async def send_message_to_conversation(conversation_name: str, message: str):
 		"""
 		Send a message to a conversation in the Nextcloud Talk app
@@ -106,25 +265,85 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
-	async def list_messages_in_conversation(conversation_name: str, n_messages: int = 30):
+	async def list_messages_in_conversation(
+		conversation_name: str,
+		n_messages: int = 30,
+		since: Optional[str] = None,
+		before: Optional[str] = None,
+		before_id: Optional[int] = None,
+	):
 		"""
-		List messages of a conversation in the Nextcloud Talk app.
-		Each message includes its id (needed for reactions and replies) and whether it can be replied to.
+		List messages of a conversation in the Nextcloud Talk app, newest first.
+		In a group or public conversation, "you" in a message means the user only when mentions_you or reply_to_you is true.
 		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
-		:param n_messages: The number of messages to receive
-		:return: list of messages with id, timestamp, actor, message text, and reply status
+		:param n_messages: The number of messages to receive (at most 200)
+		:param since: Optional ISO datetime; only list messages sent after it.
+			Without a UTC offset it is read in the user's timezone.
+		:param before: Optional ISO datetime; only list messages sent before it.
+		:param before_id: Optional message id; only list messages older than it.
+			Pass next_before_id of a truncated result, with the same since and before, to get the next, older messages.
+		:return: the conversation name, its type, the user's id (you_are), and messages, each with:
+			id (needed for reactions and replies);
+			timestamp, and sent_at: the same time in the user's timezone;
+			actor and actor_id of the author;
+			by_you: true if the user wrote it;
+			message: text with mentions shown as @name;
+			mentions_you: true if it mentions the user or @all, "group" if it mentions a group or team, else false;
+			reply_to: display name of the author of the message this one replies to, or null;
+			reply_to_you: true if it replies to a message of the user;
+			objects: shared files, polls (type talk-poll), deck cards and locations with their ids, if any;
+			is_replyable and reactions.
+			With since, before or before_id, also truncated: true if more messages may match than were returned,
+			and next_before_id: if truncated, the before_id to pass for the older ones.
 		"""
 		conversations = await nc.talk.get_user_conversations()
 		conversation = {conv.display_name: conv for conv in conversations}[conversation_name]
-		messages = await nc.talk.receive_messages(conversation, False, n_messages)
-		return json.dumps([{
-			'id': m.message_id,
-			'timestamp': m.timestamp,
-			'actor': m.actor_display_name,
-			'message': m.message,
-			'is_replyable': m.is_replyable,
-			'reactions': m.reactions,
-		} for m in messages])
+		user_id = await nc.user
+		tz_name = await user_timezone_async(nc)
+		tz = profile_timezone(tz_name) or pytz.utc
+		paged = bool(since or before or before_id is not None)
+		next_before_id = None
+		if paged:
+			start = since_timestamp('since', since, tz_name) if since else None
+			end = since_timestamp('before', before, tz_name) if before else None
+			n_messages = min(max(n_messages, 1), TALK_PAGE_SIZE)
+			raw, next_before_id = await _messages_between(nc, conversation.token, start, end, before_id, n_messages)
+			messages = [TalkMessage(m) for m in raw]
+		else:
+			messages = await nc.talk.receive_messages(conversation, False, n_messages)
+
+		def to_dict(m):
+			parent = m.parent if isinstance(m.parent, dict) else {}
+			entry = {
+				'id': m.message_id,
+				'timestamp': m.timestamp,
+				'sent_at': datetime.fromtimestamp(m.timestamp, tz).isoformat(),
+				'actor': m.actor_display_name,
+				'actor_id': m.actor_id,
+				'by_you': is_user(m.actor_type, m.actor_id, user_id),
+				'message': resolve_mentions(m.message, m.message_parameters),
+				'mentions_you': mentions_user(m.message_parameters, user_id),
+				'reply_to': parent.get('actorDisplayName'),
+				'reply_to_you': is_user(parent.get('actorType'), parent.get('actorId'), user_id),
+				'is_replyable': m.is_replyable,
+				'reactions': m.reactions,
+			}
+			objects = shared_objects(m.message_parameters)
+			if objects:
+				entry['objects'] = objects
+			return entry
+
+		result = {
+			'conversation': conversation.display_name,
+			'type': type_name(conversation.conversation_type),
+			'you_are': user_id,
+			'messages': [to_dict(m) for m in messages],
+		}
+		if paged:
+			result['truncated'] = next_before_id is not None
+			if next_before_id is not None:
+				result['next_before_id'] = next_before_id
+		return json.dumps(result)
 
 	# --- Reactions ---
 
@@ -132,6 +351,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=message_label, highlight=('reaction',))
 	async def add_reaction(conversation_name: str, message_id: int, reaction: str):
 		"""
 		Add an emoji reaction to a message in a Talk conversation
@@ -150,6 +370,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=message_label)
 	async def remove_reaction(conversation_name: str, message_id: int, reaction: str):
 		"""
 		Remove an emoji reaction from a message in a Talk conversation.
@@ -187,6 +408,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=message_label, highlight=('message',))
 	async def reply_to_message(conversation_name: str, message_id: int, message: str, silent: bool = False):
 		"""
 		Send a message as a reply to another message in a Talk conversation.
@@ -236,16 +458,17 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""
 		Get the current state and results of a poll
 		:param conversation_name: The name of the conversation (obtainable via list_talk_conversations)
-		:param poll_id: The id of the poll (obtainable from create_poll or from message parameters in list_messages_in_conversation)
+		:param poll_id: The id of the poll (obtainable from create_poll, or as the id of an objects entry of type talk-poll in list_messages_in_conversation)
 		:return: poll data including question, options (0-based, e.g. [0] refers to the first option, [2] refers to the third option, etc.), votes, status, and who voted
 		"""
 		token = await _get_token(conversation_name)
-		return json.dumps(await nc.ocs('GET', f'/ocs/v2.php/apps/spreed/api/v1/poll/{token}/{poll_id}'))
+		return json.dumps(await _get_poll(token, poll_id))
 
 	@tool
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=poll_vote_label)
 	async def vote_on_poll(conversation_name: str, poll_id: int, option_ids: list[int]):
 		"""
 		Vote on a poll in a Talk conversation.
@@ -264,6 +487,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(conversation_radius)
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=poll_label)
 	async def close_poll(conversation_name: str, poll_id: int):
 		"""
 		Close a poll so no more votes can be cast. Only the poll creator or a moderator can close a poll.

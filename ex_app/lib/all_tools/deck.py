@@ -2,14 +2,31 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 import asyncio
 import json
+import re
 import time
 from datetime import datetime, timezone
+from email.utils import formatdate
 from typing import Optional
+
+import pytz
 from langchain_core.tools import tool
 from nc_py_api import AsyncNextcloudApp
 
-from ex_app.lib.all_tools.lib.impulse import ImpulseRadius, Reversibility, destructive, destructive_if, impulse, item_count, read_only, reversibility
+from ex_app.lib.all_tools.lib.audience import share_type_radius
+from ex_app.lib.all_tools.lib.impulse import (
+	ImpulseRadius,
+	Reversibility,
+	confirmation_display,
+	destructive,
+	destructive_if,
+	impulse,
+	item_count,
+	read_only,
+	reversibility,
+)
 from ex_app.lib.all_tools.lib.session import nc_request
+from ex_app.lib.all_tools.lib.tz import profile_timezone, since_timestamp, user_timezone_async
+from ex_app.lib.all_tools.lib.users import display_name
 
 # Resolving a card to its board costs one request per board the user can see, so
 # the map is kept per user and out here, rather than in the get_tools closure that
@@ -24,6 +41,8 @@ CARD_BOARD_MISS_INTERVAL = 10
 _card_radii: dict[str, dict] = {}
 # IComment::MAX_MESSAGE_LENGTH on the Nextcloud side.
 COMMENT_MAX_LENGTH = 1000
+# Deck ignores the start date of a card before this version.
+START_DATE_MIN_VERSION = (1, 18)
 
 
 def _forget_stale_card_radii(now: float) -> None:
@@ -48,13 +67,50 @@ def _forget_stale_card_radii(now: float) -> None:
 		del _card_radii[user_id]
 
 
+# Deck returns at most 200 comments per request, newest first
+COMMENTS_PAGE_SIZE = 200
+MAX_COMMENT_PAGES = 25
+
+
+def _created(comment) -> float:
+	# Compared as timestamps: the offset of the server's timezone changes with daylight saving time
+	return datetime.fromisoformat(comment['creationDateTime']).timestamp()
+
+
+def _with_created_at(comments: list, tz) -> list:
+	"""Add when each comment was created in tz, next to Deck's creationDateTime in the server's timezone."""
+	for comment in comments:
+		if comment.get('creationDateTime'):
+			comment['created_at'] = datetime.fromisoformat(comment['creationDateTime']).astimezone(tz).isoformat()
+	return comments
+
+
+async def _comments_since(nc, path: str, since: int) -> list:
+	"""All comments of a card created after since, newest first, comments of one second by id."""
+	comments = {}
+	offset = 0
+	for _ in range(MAX_COMMENT_PAGES):
+		page = await nc.ocs('GET', path, params={'limit': COMMENTS_PAGE_SIZE, 'offset': offset})
+		newer = [c for c in page if _created(c) > since]
+		comments.update((c['id'], c) for c in newer)
+		if len(newer) < len(page) or len(page) < COMMENTS_PAGE_SIZE:
+			return sorted(comments.values(), key=lambda c: (_created(c), c['id']), reverse=True)
+		# Deck sorts only by creation time, so the comments of the page's last second can come in another
+		# order on the next request: start it at that second again, unless the whole page is that second
+		last_second = _created(page[-1])
+		offset += sum(1 for c in page if _created(c) > last_second) or COMMENTS_PAGE_SIZE
+	raise ValueError("This card has too many comments newer than since to list them; use a later since")
+
+
 async def get_tools(nc: AsyncNextcloudApp):
 
 	DECK_API = f"{nc.app_cfg.endpoint}/index.php/apps/deck/api/v1.0"
 	DECK_HEADERS = {"Content-Type": "application/json", "OCS-APIREQUEST": "true"}
 
-	async def deck_request(method, path, payload=None):
-		response = await nc_request(nc, method, f"{DECK_API}{path}", headers=DECK_HEADERS, json=payload)
+	async def deck_request(method, path, payload=None, headers=None):
+		response = await nc_request(
+			nc, method, f"{DECK_API}{path}", headers={**DECK_HEADERS, **(headers or {})}, json=payload,
+		)
 		if response.status_code >= 400:
 			# Deck explains what went wrong in a JSON body; pass that on rather than
 			# letting the caller trip over an error object where it expected a card.
@@ -74,8 +130,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""Who a board is shared with, read off its access control list."""
 		radius = ImpulseRadius.SELF
 		for entry in board.get('acl') or []:
-			# 0 = user, 1 = group, 7 = team (circle)
-			radius = max(radius, ImpulseRadius.INDIVIDUALS if entry.get('type') == 0 else ImpulseRadius.GROUP)
+			# Deck's participant types are share types: 0 user, 1 group, 6 federated user, 7 team
+			radius = max(radius, share_type_radius(entry.get('type')))
 		return radius
 
 	async def board_radius(board_id):
@@ -170,40 +226,136 @@ async def get_tools(nc: AsyncNextcloudApp):
 		"""Sharing a board exposes every card on it, archived ones included."""
 		return await count_cards(board_id, count_limit)
 
-	async def find_user_acl(board_id, user_id):
-		"""The entry of a board's access control list that shares it with the user, if any."""
+	async def find_live_board(board_id):
+		"""The board as the board list has it: with its title and access control list."""
 		for board in await list_live_boards():
 			if board.get('id') == int(board_id):
-				for entry in board.get('acl') or []:
-					participant = entry.get('participant') or {}
-					if entry.get('type') == 0 and participant.get('uid') == user_id:
-						return entry
-				return None
+				return board
 		raise ValueError(f'No board with id {board_id!r}')
+
+	def user_acl(board, user_id):
+		"""The entry of a board's access control list that shares it with the user, if any."""
+		for entry in board.get('acl') or []:
+			participant = entry.get('participant') or {}
+			if entry.get('type') == 0 and participant.get('uid') == user_id:
+				return entry
+		return None
+
+	async def find_user_acl(board_id, user_id):
+		return user_acl(await find_live_board(board_id), user_id)
 
 	def check_comment_length(message):
 		"""Deck rejects comments over 1000 characters, on update with a bare HTTP 500."""
 		if len(message) > COMMENT_MAX_LENGTH:
 			raise ValueError(f'The comment is {len(message) - COMMENT_MAX_LENGTH} characters too long, including the note about the AI Assistant')
 
-	def parse_due_date(due_date):
-		"""Deck answers a due date it cannot read with a bare HTTP 500, or reads it as some other date."""
+	async def parse_card_date(value, name):
+		"""Deck answers a date it cannot read with a bare HTTP 500, or reads it as some other date.
+
+		Newer Deck versions also refuse a datetime without a UTC offset, so one without
+		is read in the user's timezone, or in UTC when the profile has none.
+		"""
 		try:
-			return datetime.fromisoformat(due_date.strip()).isoformat()
+			parsed = datetime.fromisoformat(value.strip())
 		except ValueError:
 			raise ValueError(
-				f'The due date {due_date!r} is not a valid ISO date; '
+				f'The {name} {value!r} is not a valid ISO date; '
 				"use YYYY-MM-DD, e.g. '2024-12-01', or a full ISO datetime, e.g. '2024-12-01T14:00:00+01:00'"
 			) from None
+		if parsed.tzinfo is None:
+			parsed = (profile_timezone(await user_timezone_async(nc)) or pytz.utc).localize(parsed)
+		return parsed.isoformat()
 
-	async def card_update_overwrites(title=None, description=None, due_date=None):
-		"""The title, description and due date it replaces are not kept anywhere; done can simply be toggled back."""
-		return title is not None or description is not None or due_date is not None
+	async def check_start_date_support():
+		"""Older Deck versions drop a start date without saying so."""
+		version = (await nc.capabilities).get('deck', {}).get('version') or ''
+		if tuple(int(part) for part in re.findall(r'\d+', version)[:2]) < START_DATE_MIN_VERSION:
+			raise ValueError(f'This Deck version ({version or "unknown"}) does not support start dates on cards; Deck 1.18 or newer is needed')
 
-	async def card_update_reversibility(title=None, description=None, due_date=None):
-		if await card_update_overwrites(title, description, due_date):
+	async def card_update_overwrites(title=None, description=None, due_date=None, start_date=None):
+		"""The title, description and dates it replaces are not kept anywhere; done can simply be toggled back."""
+		return any(value is not None for value in (title, description, due_date, start_date))
+
+	async def card_update_reversibility(title=None, description=None, due_date=None, start_date=None):
+		if await card_update_overwrites(title, description, due_date, start_date):
 			return Reversibility.IRREVERSIBLE
 		return Reversibility.REVERSIBLE
+
+	async def find_card(board_id, stack_id, card_id):
+		"""The card with its stack and board, as Deck holds them under these ids."""
+		board, stack, card = await asyncio.gather(
+			deck_request('GET', f'/boards/{board_id}'),
+			deck_request('GET', f'/boards/{board_id}/stacks/{stack_id}'),
+			deck_request('GET', f'/boards/{board_id}/stacks/{stack_id}/cards/{card_id}'),
+		)
+		# Deck finds a card by its id alone, so ids that do not belong together
+		# would name a card on one board while the call files it under another.
+		if stack.get('boardId') != int(board_id) or card.get('stackId') != int(stack_id):
+			raise ValueError(f'Card {card_id} is not in stack {stack_id} of board {board_id}')
+		return board, stack, card
+
+	def name_card(board, stack, card):
+		return {'card': card.get('title'), 'stack': stack.get('title'), 'board': board.get('title')}
+
+	async def user_name(user_id, board=None):
+		"""The user's display name, read off the board where they are on it, else looked up."""
+		# Assignees are on the board already, so its owner and access list usually name them.
+		owner = (board or {}).get('owner') or {}
+		if isinstance(owner, dict) and owner.get('uid') == user_id and owner.get('displayname'):
+			return owner['displayname']
+		name = (((user_acl(board, user_id) if board else None) or {}).get('participant') or {}).get('displayname')
+		return name or await display_name(nc, user_id)
+
+	async def card_label(board_id, stack_id, card_id):
+		"""Name the card by what Deck holds under these ids, not by what the model says it is."""
+		return name_card(*await find_card(board_id, stack_id, card_id))
+
+	async def card_move_label(board_id, stack_id, card_id, target_stack_id):
+		"""Name the card and the stack it goes to: the target is an id as well."""
+		(board, stack, card), target = await asyncio.gather(
+			find_card(board_id, stack_id, card_id),
+			deck_request('GET', f'/boards/{board_id}/stacks/{target_stack_id}'),
+		)
+		if target.get('boardId') != int(board_id):
+			raise ValueError(f'Stack {target_stack_id} is not on board {board_id}')
+		return {**name_card(board, stack, card), 'target_stack': target.get('title')}
+
+	async def card_tag_label(board_id, stack_id, card_id, label_id):
+		"""Name the card and the board label added to or removed from it."""
+		board, stack, card = await find_card(board_id, stack_id, card_id)
+		tag = next((tag for tag in board.get('labels') or [] if tag.get('id') == int(label_id)), None)
+		if tag is None:
+			raise ValueError(f'No label {label_id} on board {board_id}')
+		return {**name_card(board, stack, card), 'card_label': tag.get('title')}
+
+	async def card_user_label(board_id, stack_id, card_id, user_id):
+		"""Name the card and who is assigned to it or taken off it."""
+		board, stack, card = await find_card(board_id, stack_id, card_id)
+		name = await user_name(user_id, board)
+		return {**name_card(board, stack, card), 'user': name}
+
+	async def board_label(board_id):
+		"""Name the board a new stack goes on."""
+		board = await deck_request('GET', f'/boards/{board_id}')
+		return {'board': board.get('title')}
+
+	async def stack_label(board_id, stack_id):
+		"""Name the stack by its current title, which a rename is about to replace."""
+		board, stack = await asyncio.gather(
+			deck_request('GET', f'/boards/{board_id}'),
+			deck_request('GET', f'/boards/{board_id}/stacks/{stack_id}'),
+		)
+		# Deck finds a stack by its id alone, whatever board the path names.
+		if stack.get('boardId') != int(board_id):
+			raise ValueError(f'Stack {stack_id} is not on board {board_id}')
+		return {'stack': stack.get('title'), 'board': board.get('title')}
+
+	async def board_share_label(board_id, user_id):
+		"""Name the board and who gains or loses it, by display name rather than account id."""
+		board = await find_live_board(board_id)
+		name = ((user_acl(board, user_id) or {}).get('participant') or {}).get('displayname')
+		# Somebody the board is not shared with yet is not on its list to read the name off.
+		return {'board': board.get('title'), 'user': name or await display_name(nc, user_id)}
 
 	@tool
 	@impulse(ImpulseRadius.SELF)
@@ -240,6 +392,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Whoever it reaches can read and copy the board right away; unsharing it later does not take that back.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(board_size)
+	@confirmation_display(labels=board_share_label)
 	async def share_board(board_id: int, user_id: str, can_edit: bool = True, can_share: bool = False, can_manage: bool = False):
 		"""
 		Share a Deck board with a user account
@@ -268,6 +421,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# The share can be made again just like it was.
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(board_size)
+	@confirmation_display(labels=board_share_label)
 	async def unshare_board(board_id: int, user_id: str):
 		"""
 		Stop sharing a Deck board with a user account
@@ -283,40 +437,69 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
-	async def list_board_cards(board_id: int, stack_id: Optional[int] = None, archived: bool = False):
+	async def list_board_cards(
+		board_id: int,
+		stack_id: Optional[int] = None,
+		archived: bool = False,
+		modified_since: Optional[str] = None,
+		include_description: bool = True,
+	):
 		"""
 		List all cards in a Deck board with their metadata.
 		Each card includes its id and stack_id (needed for the other card tools, e.g. update_card, move_card, add_card_comment),
-		title, description, stack, labels, assignees, due date, archived status, and done status.
+		title, description, stack, labels, assignees, start date, due date, archived status, done status,
+		and when it was last modified.
 		Use this tool to find cards when the agent only knows a card by name or context, not by id.
 		Archived cards are only listed when archived is true.
 		:param board_id: the id of the board (obtainable with list_boards)
 		:param stack_id: optional - filter to cards in this specific stack only (obtainable with list_boards)
 		:param archived: optional - true to list the archived cards instead of the active ones (default false)
-		:return: list of cards with id, title, description, stack_id, stack_title, labels, assignees, due_date, archived, done, comments_count
+		:param modified_since: optional - ISO datetime; only list cards modified after it, newest first.
+			Without a UTC offset it is read in the user's timezone.
+		:param include_description: optional - false to leave out the card descriptions, which can be long
+			(default true)
+		:return: list of cards with id, title, description, stack_id, stack_title, labels, assignees, start_date, due_date,
+			archived, done, comments_count, last_modified
 		"""
-		stacks = await deck_request('GET', f"/boards/{board_id}/stacks/archived" if archived else f"/boards/{board_id}/stacks")
+		tz_name = await user_timezone_async(nc)
+		profile_tz = profile_timezone(tz_name)
+		since = None
+		headers = None
+		if modified_since:
+			since = since_timestamp('modified_since', modified_since, tz_name)
+			# Deck only honours this header for the active cards; the filter below covers the archived ones.
+			headers = {'If-Modified-Since': formatdate(since, usegmt=True)}
+
+		stacks = await deck_request(
+			'GET',
+			f"/boards/{board_id}/stacks/archived" if archived else f"/boards/{board_id}/stacks",
+			headers=headers,
+		)
 
 		cards = []
 		for stack in stacks:
 			if stack_id is not None and stack['id'] != stack_id:
 				continue
 			for card in stack.get('cards', []):
+				last_modified = card.get('lastModified') or 0
+				if since is not None and last_modified <= since:
+					continue
 				labels = []
-				for label in card.get('labels', []):
+				for label in card.get('labels') or []:
 					labels.append({
 						'id': label['id'],
 						'title': label['title'],
 						'color': label['color'],
 					})
 				assignees = []
-				for assignment in card.get('assignedUsers', []):
+				for assignment in card.get('assignedUsers') or []:
 					participant = assignment.get('participant', {})
 					assignees.append({
 						'uid': participant.get('uid'),
 						'displayname': participant.get('displayname'),
 					})
-				cards.append({
+				modified_at = datetime.fromtimestamp(last_modified, profile_tz or pytz.utc) if last_modified else None
+				entry = {
 					'id': card['id'],
 					'title': card['title'],
 					'description': card.get('description', ''),
@@ -324,18 +507,26 @@ async def get_tools(nc: AsyncNextcloudApp):
 					'stack_title': stack['title'],
 					'labels': labels,
 					'assignees': assignees,
+					'start_date': card.get('startdate'),
 					'due_date': card.get('duedate'),
 					'archived': card.get('archived', False),
 					'done': card.get('done'),
 					'comments_count': card.get('commentsCount', 0),
-				})
-		return json.dumps(cards)
+					'last_modified': modified_at.isoformat() if modified_at else None,
+				}
+				if not include_description:
+					del entry['description']
+				cards.append((last_modified, entry))
+		if since is not None:
+			cards.sort(key=lambda c: c[0], reverse=True)
+		return json.dumps([entry for _, entry in cards])
 
 	@tool
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
-	async def add_card(board_id: int, stack_id: int, title: str, description: Optional[str] = None, due_date: Optional[str] = None):
+	@confirmation_display(labels=stack_label, highlight=('title', 'description', 'due_date', 'start_date'))
+	async def add_card(board_id: int, stack_id: int, title: str, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None):
 		"""
 		Create a new card in a list of a kanban board in the Nextcloud Deck app.
 		When using this tool, you need to specify in which board and stack the card should be created.
@@ -344,10 +535,14 @@ async def get_tools(nc: AsyncNextcloudApp):
 		:param title: The title of the card
 		:param description: Optional description for the card
 		:param due_date: Optional due date in ISO format (YYYY-MM-DD or a full ISO datetime)
+		:param start_date: Optional start date in ISO format (YYYY-MM-DD or a full ISO datetime)
 		:return: the created card with its id
 		"""
 		if due_date:
-			due_date = parse_due_date(due_date)
+			due_date = await parse_card_date(due_date, 'due date')
+		if start_date:
+			await check_start_date_support()
+			start_date = await parse_card_date(start_date, 'start date')
 		description_with_ai_note = f"{description or ''}\n\nCreated by Nextcloud AI Assistant."
 
 		payload = {
@@ -358,6 +553,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 		}
 		if due_date:
 			payload['duedate'] = due_date
+		if start_date:
+			payload['startdate'] = start_date
 
 		return json.dumps(await deck_request('POST', f'/boards/{board_id}/stacks/{stack_id}/cards', payload))
 
@@ -365,6 +562,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=card_tag_label)
 	async def add_card_label(board_id: int, stack_id: int, card_id: int, label_id: int):
 		"""
 		Add a label to a card
@@ -382,6 +580,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(assignment_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=card_user_label)
 	async def assign_card_to_user(board_id: int, stack_id: int, card_id: int, user_id: str):
 		"""
 		Assign a card to a user
@@ -401,6 +600,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Deck keeps deleted cards around for undoing the deletion.
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(1)
+	@confirmation_display(labels=card_label)
 	async def delete_card(board_id: int, stack_id: int, card_id: int):
 		"""
 		Delete a card from a board
@@ -416,20 +616,26 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive_if(card_update_overwrites)
 	@reversibility(card_update_reversibility)
 	@item_count(1)
-	async def update_card(board_id: int, stack_id: int, card_id: int, title: Optional[str] = None, description: Optional[str] = None, due_date: Optional[str] = None, done: Optional[bool] = None):
+	@confirmation_display(labels=card_label, highlight=('title', 'description', 'due_date', 'start_date'))
+	async def update_card(board_id: int, stack_id: int, card_id: int, title: Optional[str] = None, description: Optional[str] = None, due_date: Optional[str] = None, start_date: Optional[str] = None, done: Optional[bool] = None):
 		"""
-		Update the title, description, due date or done status of a card. Fields that are left out stay as they are.
+		Update the title, description, start date, due date or done status of a card. Fields that are left out stay as they are.
 		:param board_id: the id of the board (obtainable with list_boards)
 		:param stack_id: the id of the stack the card is currently in (obtainable with list_board_cards)
 		:param card_id: the id of the card (obtainable with list_board_cards)
 		:param title: optional new title of the card
 		:param description: optional new description of the card, replacing the current one
 		:param due_date: optional new due date in ISO format (YYYY-MM-DD or a full ISO datetime); pass an empty string to remove the due date
+		:param start_date: optional new start date in ISO format (YYYY-MM-DD or a full ISO datetime); pass an empty string to remove the start date
 		:param done: optional - true to mark the card as done, false to mark it as not done
 		:return: the updated card
 		"""
 		if due_date:
-			due_date = parse_due_date(due_date)
+			due_date = await parse_card_date(due_date, 'due date')
+		if start_date is not None:
+			await check_start_date_support()
+		if start_date:
+			start_date = await parse_card_date(start_date, 'start date')
 		path = f'/boards/{board_id}/stacks/{stack_id}/cards/{card_id}'
 		card = await deck_request('GET', path)
 		# Deck reads the card by its id alone and then files it under the stack in the
@@ -470,6 +676,8 @@ async def get_tools(nc: AsyncNextcloudApp):
 			'description': new_description,
 			'order': card.get('order') or 0,
 			'duedate': (due_date or None) if due_date is not None else card.get('duedate'),
+			# Deck clears the start date of a card whenever an update leaves it out.
+			'startdate': (start_date or None) if start_date is not None else card.get('startdate'),
 			# Deck clears the done status of a card whenever an update leaves it out.
 			'done': new_done,
 		}
@@ -479,6 +687,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=card_move_label)
 	async def move_card(board_id: int, stack_id: int, card_id: int, target_stack_id: int):
 		"""
 		Move a card to another stack of the same board. The card is placed at the bottom of the target stack.
@@ -502,6 +711,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=card_label)
 	async def archive_card(board_id: int, stack_id: int, card_id: int):
 		"""
 		Archive a card. Archived cards are hidden from the board but can be unarchived again.
@@ -516,6 +726,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=card_label)
 	async def unarchive_card(board_id: int, stack_id: int, card_id: int):
 		"""
 		Unarchive a previously archived card, making it visible on the board again.
@@ -530,6 +741,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=card_tag_label)
 	async def remove_card_label(board_id: int, stack_id: int, card_id: int, label_id: int):
 		"""
 		Remove a label from a card
@@ -547,6 +759,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=card_user_label)
 	async def unassign_user_from_card(board_id: int, stack_id: int, card_id: int, user_id: str):
 		"""
 		Remove a user's assignment from a card
@@ -566,6 +779,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@impulse(board_radius)
 	@reversibility(Reversibility.REVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=board_label, highlight=('title',))
 	async def create_stack(board_id: int, title: str):
 		"""
 		Create a new stack (list/column) on a board. The stack is added after the existing stacks.
@@ -586,6 +800,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@destructive
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(labels=stack_label, highlight=('title',))
 	async def rename_stack(board_id: int, stack_id: int, title: str):
 		"""
 		Rename a stack (list/column) on a board
@@ -614,6 +829,7 @@ async def get_tools(nc: AsyncNextcloudApp):
 	# Deck keeps deleted stacks around for undoing the deletion.
 	@reversibility(Reversibility.RECOVERABLE)
 	@item_count(stack_size)
+	@confirmation_display(labels=stack_label)
 	async def delete_stack(board_id: int, stack_id: int):
 		"""
 		Delete a stack (list/column) from a board, together with all cards on it
@@ -628,24 +844,40 @@ async def get_tools(nc: AsyncNextcloudApp):
 	@tool
 	@impulse(ImpulseRadius.SELF)
 	@read_only
-	async def list_card_comments(card_id: int, limit: int = 20, offset: int = 0):
+	async def list_card_comments(card_id: int, limit: int = 20, offset: int = 0, since: Optional[str] = None):
 		"""
-		List all comments on a Deck card
+		List all comments on a Deck card, newest first
 		:param card_id: the id of the card (obtainable with list_board_cards)
-		:param limit: maximum number of comments to return (default 20)
+		:param limit: maximum number of comments to return (default 20, at most 200)
 		:param offset: pagination offset (default 0)
-		:return: list of comments with id, message, author, and creation date
+		:param since: optional - ISO datetime; only list comments created after it.
+			Without a UTC offset it is read in the user's timezone.
+		:return: list of comments with id, message, author, creation date, and created_at: the creation date
+			in the user's timezone. With since: {comments: that list, truncated: true if more comments match,
+			raise offset for them}
 		"""
-		return json.dumps(await nc.ocs('GET', f'/ocs/v2.php/apps/deck/api/v1.0/cards/{card_id}/comments', params={
-			'limit': limit,
-			'offset': offset,
-		}))
+		path = f'/ocs/v2.php/apps/deck/api/v1.0/cards/{card_id}/comments'
+		tz_name = await user_timezone_async(nc)
+		tz = profile_timezone(tz_name) or pytz.utc
+		if not since:
+			comments = await nc.ocs('GET', path, params={'limit': limit, 'offset': offset})
+			return json.dumps(_with_created_at(comments, tz))
+
+		limit = min(max(limit, 1), COMMENTS_PAGE_SIZE)
+		offset = max(offset, 0)
+		# all of them, so that offset works on one stable order across calls
+		matching = await _comments_since(nc, path, since_timestamp('since', since, tz_name))
+		return json.dumps({
+			'comments': _with_created_at(matching[offset:offset + limit], tz),
+			'truncated': len(matching) > offset + limit,
+		})
 
 	@tool
 	@impulse(card_radius)
 	# Whoever sees the board may have read it.
 	@reversibility(Reversibility.IRREVERSIBLE)
 	@item_count(1)
+	@confirmation_display(highlight=('message',))
 	async def add_card_comment(card_id: int, message: str, parent_id: Optional[int] = None):
 		"""
 		Add a comment to a Deck card

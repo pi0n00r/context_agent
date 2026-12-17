@@ -7,7 +7,7 @@ from time import monotonic
 from typing import Any, cast
 
 import pytz
-from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, RemoveMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
@@ -19,7 +19,7 @@ from ex_app.lib.all_tools.lib.tz import user_timezone_async
 from ex_app.lib.all_tools.nextcloud_links import get_absolute_base_url
 from ex_app.lib.all_tools.skills import list_skills_metadata
 from ex_app.lib.context_window import CHARS_PER_TOKEN, MIN_CONTEXT_BUDGET, conversation_budget, render_transcripts, select_context, truncate_text
-from ex_app.lib.graph import CONFIRM_TOOLS_NODE, AgentState, get_graph
+from ex_app.lib.graph import CONFIRM_TOOLS_NODE, AgentState, answer_denied_calls, get_graph, model_for_turn
 from ex_app.lib.jsonplus import JsonPlusSerializer
 from ex_app.lib.logger import log
 from ex_app.lib.memorysaver import MemorySaver
@@ -325,7 +325,9 @@ At the end of each message to the user, if you have carried out a task or answer
 			# the conversation and not as a part of the instructions. It is not kept in the state.
 			model_messages = [HumanMessage(content=SUMMARY_MESSAGE_PREFIX + summary)] + model_messages
 
-		response = await bound_model.ainvoke([system_prompt] + model_messages, config)
+		model, model_update = model_for_turn(state, bound_model, lambda: ChatWithNextcloud(nc=nc, multimodal=multimodal))
+		update.update(model_update)
+		response = await model.ainvoke([system_prompt] + model_messages, config)
 		# We return a list, because this will get added to the existing list
 		update["messages"].append(response)
 		return update
@@ -340,23 +342,17 @@ At the end of each message to the user, if you have carried out a task or answer
 
 	graph, classifications = await get_graph(call_model, tools, checkpointer, policy)
 
-	state_snapshot = graph.get_state(graph_config)
+	# A copy per task, as tasks run concurrently. Tools can read the id of the task they run for from their config.
+	# The key starts with "__" so that langgraph does not copy it into the metadata of the checkpoints in the conversation token.
+	task_graph_config = {**graph_config, "configurable": {**graph_config["configurable"], "__ocp_task_id": task.get('id')}}
+
+	state_snapshot = graph.get_state(task_graph_config)
 
 	## if the next step is a tool call
 	if state_snapshot.next == (CONFIRM_TOOLS_NODE, ):
 		if task['input']['confirmation'] == 0:
-			if task['input']['input'] != '':
-				rejection_message = f"The user denied the tool call. The user said: '{task['input']['input']}'. Continue assisting and adapt the tool call to follow the user's instructions."
-			else:
-				rejection_message = "The user denied the tool call. Continue assisting but do not use the tool call for now."
 			new_input = {
-				"messages": [
-					ToolMessage(
-						tool_call_id=tool_call["id"],
-						content=rejection_message,
-					)
-					for tool_call in state_snapshot.values['messages'][-1].tool_calls
-				]
+				"messages": answer_denied_calls(state_snapshot.values['messages'][-1].tool_calls, task['input']['input'])
 			}
 		else:
 			new_input = None
@@ -398,7 +394,7 @@ At the end of each message to the user, if you have carried out a task or answer
 		last_stream_update = now
 		last_reported_stream_state = stream_state
 
-	async for event in graph.astream(new_input, graph_config, stream_mode=stream_mode):
+	async for event in graph.astream(new_input, task_graph_config, stream_mode=stream_mode):
 		if isinstance(event, tuple):
 			mode, payload = event
 		else:
@@ -429,12 +425,13 @@ At the end of each message to the user, if you have carried out a task or answer
 
 	await report_stream_state(force=True)
 
-	state_snapshot = graph.get_state(graph_config)
+	state_snapshot = graph.get_state(task_graph_config)
 	actions = ''
 	if state_snapshot.next == (CONFIRM_TOOLS_NODE, ):
 		# Each call carries the impulse radius it reaches, whether it destroys
-		# something, whether it can be taken back and how many items it touches, so
-		# a consumer can word its confirmation dialog per action.
+		# something, whether it can be taken back, how many items it touches and,
+		# when its tool names it, which item -- so a consumer can word its
+		# confirmation dialog per action.
 		actions = json.dumps(classifications.annotate(last_message.tool_calls))
 
 	result = {
